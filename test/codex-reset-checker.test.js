@@ -105,6 +105,7 @@ function createAuthFile(accessToken = 'token-secret', accountId = 'account-secre
 
 async function captureMain(args, responses) {
   const originalArgv = process.argv;
+  const originalExitCode = process.exitCode;
   const originalLog = console.log;
   const originalError = console.error;
   const stdout = [];
@@ -120,9 +121,10 @@ async function captureMain(args, responses) {
       return requestCalls;
     });
 
-    return { stdout, stderr, calls };
+    return { stdout, stderr, calls, exitCode: process.exitCode || 0 };
   } finally {
     process.argv = originalArgv;
+    process.exitCode = originalExitCode;
     console.log = originalLog;
     console.error = originalError;
   }
@@ -625,10 +627,34 @@ async function testWatchCliOptions() {
     () => checker.getCliOptions(['--unknown']),
     /未知選項：--unknown/
   );
-  assert.throws(
-    () => checker.getCliOptions(['/tmp/one.json', '/tmp/two.json']),
-    /只能指定一個 auth\.json 路徑/
-  );
+}
+
+async function testMultipleAuthCliOptions() {
+  const home = process.platform === 'win32' ? process.env.USERPROFILE || os.homedir() : os.homedir();
+  const defaultPath = path.join(home, '.codex', 'auth.json');
+  const defaults = checker.getCliOptions([]);
+  assert.strictEqual(defaults.authPath, defaultPath);
+  assert.deepStrictEqual(defaults, checker.getCliOptions([defaultPath]));
+  assert.deepStrictEqual(defaults, checker.getCliOptions(['--auth', defaultPath]));
+  assert.deepStrictEqual(defaults, checker.getCliOptions([`--auth=${defaultPath}`]));
+
+  const paths = ['one.json', 'two with spaces.json', '三/auth.json', 'four.json'];
+  assert.deepStrictEqual(checker.getCliOptions(paths).authPaths, paths);
+  const mixed = checker.getCliOptions([
+    '--auth', paths[0], paths[1], '-w', `--auth=${paths[2]}`, '--auth', paths[3], '-t',
+  ]);
+  assert.deepStrictEqual(mixed.authPaths, paths);
+  assert.strictEqual(mixed.watch, true);
+  assert.strictEqual(mixed.exactTime, true);
+  assert.throws(() => checker.getCliOptions([...paths, '--auth', '--json']), /--auth 需要指定/);
+  assert.throws(() => checker.getCliOptions([...paths, '--auth=']), /--auth 需要指定/);
+  for (const reset of ['--reset', '--reset=8ae96ff3-3425-4f4c-8772-b6fd61502868']) {
+    assert.throws(() => checker.getCliOptions([reset, ...paths]), /--reset 只能指定一個 auth\.json/);
+    assert.throws(
+      () => checker.getCliOptions(['--auth', paths[0], reset, '--force', paths[1]]),
+      /--reset 只能指定一個 auth\.json/
+    );
+  }
 }
 
 async function testResetCliOptions() {
@@ -776,6 +802,9 @@ async function testVersionCliOptions() {
   const stdoutHelp = execFileSync(process.execPath, [binPath, '--help'], {
     encoding: 'utf8',
   });
+  assert.ok(stdoutHelp.includes('[auth.json 路徑 ...]'));
+  assert.ok(stdoutHelp.includes('可重複指定'));
+  assert.ok(stdoutHelp.includes('限單一路徑'));
   assert.ok(stdoutHelp.includes('-v, --version'));
   assert.ok(stdoutHelp.includes('顯示版本資訊'));
 }
@@ -1346,6 +1375,100 @@ async function testWatchMouseClickTogglesResetTime() {  const auth = createAuthF
   } finally {
     console.log = originalLog;
     auth.cleanup();
+  }
+}
+
+async function testMultipleAuthWatch() {
+  const first = createAuthFile('first-token', 'first-account');
+  const second = createAuthFile('second-token', 'second-account');
+  const input = new EventEmitter();
+  input.isTTY = true;
+  const writes = [];
+  const output = { columns: 120, rows: 25, write: (text) => writes.push(text) };
+  const paths = [first.authPath, second.authPath];
+  const responses = {
+    '/backend-api/wham/rate-limit-reset-credits': { body: { credits: [{ status: 'active' }] } },
+    '/backend-api/wham/usage': { body: usageResponse() },
+    '/backend-api/accounts/check/v4-2023-04-27': { body: {
+      accounts: {
+        default: { entitlement: { expires_at: '2026-01-01T00:00:00Z' } },
+        second: {
+          account: { account_id: 'second-account' },
+          entitlement: { expires_at: '2026-10-05T10:31:00Z' },
+        },
+      },
+    } },
+  };
+  try {
+    await withFakeHttps(responses, async (calls) => {
+      const watcher = checker.startWatch(checker.getCliOptions(['-w', '--time-format=utc', ...paths]), {
+        output, input, signalEmitter: new EventEmitter(),
+        setIntervalFunction: () => ({}), clearIntervalFunction: () => {},
+      });
+      try {
+        const initial = await captureConsole(() => watcher.ready);
+        const assertBothAccounts = (lines) => {
+          for (const authPath of paths) assert.ok(lines.some((line) => line.includes(authPath)));
+          assert.strictEqual(lines.filter((line) => line.includes('Spacebar')).length, 1);
+          assert.ok(lines[lines.length - 1].includes('下次刷新'));
+          assert.ok(lines.some((line) => line.includes('續約時間：2026-10-05 10:31 +00:00')));
+        };
+        assertBothAccounts(initial.stdout);
+        assert.strictEqual(calls.length, 6);
+        // 最後一張卡片在畫面捲動後仍可見，最下方保留游標所在的空白列。
+        const fromBottom = initial.stdout.slice().reverse().findIndex((line) => line.includes('後重設'));
+        assert.ok(fromBottom >= 0 && fromBottom < output.rows - 1);
+        const row = output.rows - 1 - fromBottom;
+        const redraw = await captureConsole(async () => {
+          input.emit('data', Buffer.from(`\x1b[<0;5;${row}M`));
+          await new Promise((resolve) => setImmediate(resolve));
+        });
+        assertBothAccounts(redraw.stdout);
+        assert.strictEqual(calls.length, 6, '點擊第二個帳號應從快取重繪全部帳號');
+        assert.ok(!redraw.stdout.some((line) => line.includes('後重設')));
+        const refresh = await captureConsole(() => watcher.refresh());
+        assertBothAccounts(refresh.stdout);
+        assert.strictEqual(calls.length, 12);
+        assert.strictEqual(writes.filter((text) => text === '\x1b[2J\x1b[H').length, 3);
+      } finally {
+        watcher.stop();
+      }
+    });
+  } finally {
+    first.cleanup();
+    second.cleanup();
+  }
+}
+
+async function testMultipleAuthWatchJson() {
+  const first = createAuthFile();
+  const second = createAuthFile('');
+  const writes = [];
+  try {
+    const options = checker.getCliOptions([first.authPath, second.authPath, '--watch', '--json']);
+    await withFakeHttps({ default: { body: { available_count: 2 } } }, async () => {
+      const watcher = checker.startWatch(options, {
+        output: { isTTY: false, write: (text) => writes.push(text) },
+        input: { isTTY: false },
+        signalEmitter: new EventEmitter(),
+        setIntervalFunction: () => ({}), clearIntervalFunction: () => {},
+      });
+      try {
+        const initial = await captureConsole(() => watcher.ready);
+        const rows = JSON.parse(initial.stdout.join('\n'));
+        assert.strictEqual(rows[0].available_count, 2);
+        assert.match(rows[1].error, /tokens\.access_token/);
+        fs.writeFileSync(second.authPath, JSON.stringify({ tokens: { access_token: 'new-token' } }));
+        const refresh = await captureConsole(() => watcher.refresh());
+        assert.deepStrictEqual(JSON.parse(refresh.stdout.join('\n')).map((r) => r.available_count), [2, 2]);
+        assert.deepStrictEqual(writes, [], 'JSON 資料流不應混入清除畫面的控制碼');
+      } finally {
+        watcher.stop();
+      }
+    });
+  } finally {
+    first.cleanup();
+    second.cleanup();
   }
 }
 
@@ -2102,7 +2225,7 @@ async function testUsageHttpFailuresKeepManualJsonAndMaskToken() {
           '/backend-api/wham/usage': {
             statusCode,
             statusMessage: statusCode === 401 ? 'Unauthorized' : 'Failure',
-            body: JSON.stringify({ token: 'token-secret', account: 'account-secret' }),
+            body: JSON.stringify({ token: 'Bearer token-secret', account: 'account-secret' }),
           },
         }
       );
@@ -2166,6 +2289,119 @@ async function testSuccessfulJsonKeepsRawUsageAndAddsNormalizedUsage() {
   }
 }
 
+async function testMultipleAuthJson() {
+  const first = createAuthFile('first-token', 'first-account');
+  const second = createAuthFile('second-token', 'second-account');
+  try {
+    const raw = usageResponse();
+    const responses = {
+      '/backend-api/wham/rate-limit-reset-credits': [
+        { body: { available_count: 1, credits: [], note: 'first-token' } },
+        { body: { available_count: 2, credits: [], note: 'second-token' } },
+      ],
+      '/backend-api/wham/usage': [
+        { body: raw },
+        { statusCode: 429, body: 'second-token second-account' },
+      ],
+      '/backend-api/accounts/check/v4-2023-04-27': [
+        { body: {
+          account_id: 'first-account',
+          accounts: {
+            'first-account': { plan: 'plus' },
+            'second-account': { plan: 'pro' },
+          },
+        } },
+        { body: { account_id: 'second-account' } },
+      ],
+    };
+    const single = await captureMain([first.authPath, '--json'], responses);
+    const original = JSON.parse(single.stdout.join('\n'));
+    assert.strictEqual(original.auth_path, undefined);
+    assert.strictEqual(original.available_count, 1);
+    const { stdout, stderr } = await captureMain(
+      ['--auth', first.authPath, '--json', `--auth=${second.authPath}`], responses
+    );
+    assert.strictEqual(stdout.length, 1);
+    const rows = JSON.parse(stdout[0]);
+    assert.strictEqual(rows.length, 2);
+    const { account_status: status, ...firstRow } = rows[0];
+    const { account_status: originalStatus, ...singleRow } = original;
+    assert.deepStrictEqual(firstRow, { ...singleRow, auth_path: first.authPath });
+    assert.strictEqual(status.account_id, '[已隱藏]');
+    assert.deepStrictEqual(Object.values(status.accounts), Object.values(originalStatus.accounts));
+    assert.strictEqual(rows[1].auth_path, second.authPath);
+    assert.strictEqual(rows[1].available_count, 2);
+    assert.strictEqual(rows[1].usage, null);
+    assert.match(rows[1].usage_error, /HTTP 429/);
+    assert.strictEqual(stderr.length, 1);
+    assert.ok(stderr[0].includes(second.authPath));
+    assert.doesNotMatch([...stdout, ...stderr].join('\n'), /(first|second)-(token|account)/);
+  } finally {
+    first.cleanup();
+    second.cleanup();
+  }
+}
+
+async function testMultipleAuthInvalidJson() {
+  const invalid = createAuthFile();
+  const valid = createAuthFile('token-abc', '1');
+  try {
+    fs.writeFileSync(invalid.authPath, '{"tokens":{"access_token":leak-test-credential}}');
+    const { stdout, stderr, exitCode } = await captureMain(
+      [invalid.authPath, valid.authPath, '--json'],
+      { default: { body: { available_count: 1, account_id: '1' } } }
+    );
+    assert.strictEqual(exitCode, 1);
+    assert.doesNotMatch([...stdout, ...stderr].join('\n'), /leak-test/);
+    const rows = JSON.parse(stdout[0]);
+    assert.match(rows[0].error, /讀取或解析 auth\.json 失敗/);
+    assert.strictEqual(rows[1].auth_path, valid.authPath);
+    assert.strictEqual(rows[1].available_count, 1);
+    assert.strictEqual(rows[1].account_id, '[已隱藏]');
+  } finally {
+    invalid.cleanup();
+    valid.cleanup();
+  }
+}
+
+async function testMultipleAuthPartialFailure() {
+  const bad = createAuthFile('bad-token', 'bad-account');
+  const good = createAuthFile();
+  const missing = path.join(path.dirname(good.authPath), 'missing.json');
+  try {
+    const paths = [missing, bad.authPath, good.authPath];
+    const responses = {
+      '/backend-api/wham/rate-limit-reset-credits': [
+        { statusCode: 401, body: 'bad-token bad-account' },
+        { body: { available_count: 3, credits: [] } },
+      ],
+      '/backend-api/wham/usage': { body: usageResponse() },
+      '/backend-api/accounts/check/v4-2023-04-27': { body: {} },
+    };
+    for (const json of [true, false]) {
+      const { stdout, stderr, exitCode } = await captureMain(json ? [...paths, '--json'] : paths, responses);
+      assert.strictEqual(exitCode, 1);
+      assert.strictEqual(stderr.length, 2);
+      assert.ok(stderr[0].includes(missing));
+      assert.ok(stderr[1].includes(bad.authPath));
+      assert.doesNotMatch([...stdout, ...stderr].join('\n'), /bad-token|bad-account/);
+      if (json) {
+        const rows = JSON.parse(stdout.join('\n'));
+        assert.deepStrictEqual(rows.map((row) => row.auth_path), paths);
+        assert.match(rows[0].error, /找不到 auth\.json/);
+        assert.match(rows[1].error, /HTTP 401/);
+        assert.strictEqual(rows[2].available_count, 3);
+      } else {
+        assert.ok(stdout.join('\n').includes(good.authPath));
+        assert.ok(stdout.join('\n').includes('手動重置額度'));
+      }
+    }
+  } finally {
+    bad.cleanup();
+    good.cleanup();
+  }
+}
+
 async function testJsonOutputMasksSensitiveValuesFromApiResponse() {
   const auth = createAuthFile();
 
@@ -2226,6 +2462,47 @@ async function testUsageFailureKeepsHumanManualOutput() {
     assert.ok(captured.stderr.some((line) => line.includes('使用額度查詢失敗')));
   } finally {
     auth.cleanup();
+  }
+}
+
+async function testMultipleAuthHumanOutput() {
+  const first = createAuthFile('first-token', 'first-account');
+  const second = createAuthFile('second-token', 'second-account');
+  try {
+    const { stdout, stderr, calls } = await captureMain(
+      [first.authPath, '--time-format=utc', second.authPath, '-t'],
+      {
+        '/backend-api/wham/rate-limit-reset-credits': { body: { credits: [] } },
+        '/backend-api/wham/usage': [
+          { body: { ...usageResponse(), plan_type: 'plus' } },
+          { body: usageResponse() },
+        ],
+        '/backend-api/accounts/check/v4-2023-04-27': { body: {} },
+      }
+    );
+    const output = stdout.join('\n');
+    const sections = output.split(second.authPath);
+    assert.strictEqual(sections.length, 2);
+    assert.ok(sections[0].includes(first.authPath));
+    assert.ok(sections[0].includes('方案：Plus'));
+    assert.ok(sections[1].includes('方案：Pro'));
+    for (const section of sections) {
+      assert.ok(section.includes('手動重置額度'));
+      assert.ok(section.includes('重設時間 於'));
+      assert.ok(section.includes('+00:00'));
+    }
+    assert.deepStrictEqual(stderr, []);
+    for (const name of ['first', 'second']) {
+      const requests = calls.filter((call) => call.headers.Authorization === `Bearer ${name}-token`);
+      assert.strictEqual(requests.length, 3);
+      assert.ok(requests.every((call) => call.method === 'GET' &&
+        call.headers['ChatGPT-Account-ID'] === `${name}-account`));
+      assert.ok(!output.includes(`${name}-token`));
+      assert.ok(!output.includes(`${name}-account`));
+    }
+  } finally {
+    first.cleanup();
+    second.cleanup();
   }
 }
 
@@ -2472,6 +2749,7 @@ const tests = [
   ['單筆手動重置額度版面限制在最大寬度', testSingleManualResetUsesMaxWidth],
   ['手動重置卡片各列寬度一致不破版', testManualResetCardsConsistentWidth],
   ['watch CLI 長短選項皆可解析', testWatchCliOptions],
+  ['查詢依參數順序接受多個登入檔，重置仍限一個檔案', testMultipleAuthCliOptions],
   ['reset CLI 選項、冪等鍵與互斥組合可正確解析', testResetCliOptions],
   ['-v 與 --version 選項可輸出版本資訊', testVersionCliOptions],
   ['--time-format 選項可解析並驗證取值', testTimeFormatCliOptions],
@@ -2486,6 +2764,8 @@ const tests = [
   ['watch 滑鼠點擊重設時間可在倒數與確切時間間切換', testWatchMouseClickTogglesResetTime],
   ['watch 點擊命中區對應實際重設時間列', testWatchUsageZonesMatchRenderedRows],
   ['watch 輸出最後一行顯示操作提示', testWatchHumanOutputEndsWithControls],
+  ['多路徑監看共用一行操作提示，點擊第二個帳號可從快取重繪', testMultipleAuthWatch],
+  ['多路徑監看 JSON 每次刷新輸出一行，登入檔修復後會恢復查詢', testMultipleAuthWatchJson],
   ['帳戶狀態遇到 Cloudflare 挑戰會重試且不偽裝瀏覽器', testAccountStatusRetriesAfterCloudflareChallenge],
   ['帳戶狀態查詢失敗時以 id_token 的訂閱期限作為續約時間', testRenewalFallsBackToIdTokenClaim],
   ['id_token 格式錯誤時續約時間顯示 N/A', testRenewalFallbackIgnoresMalformedIdToken],
@@ -2505,9 +2785,13 @@ const tests = [
   ['POST 逾時會標記為重置結果不明', testPostTimeoutIsMarkedAsUncertain],
   ['使用額度 HTTP 錯誤仍保留手動額度並遮罩敏感值', testUsageHttpFailuresKeepManualJsonAndMaskToken],
   ['JSON 同時保留標準化與原始使用額度', testSuccessfulJsonKeepsRawUsageAndAddsNormalizedUsage],
+  ['多路徑 JSON 為單行陣列，逐筆標示來源並遮罩憑證', testMultipleAuthJson],
+  ['多路徑 JSON 不洩漏錯誤檔案片段，數字型帳號識別值不影響額度', testMultipleAuthInvalidJson],
+  ['多路徑查詢有失敗時保留其他結果，回報各路徑錯誤並以 1 結束', testMultipleAuthPartialFailure],
   ['JSON API 回應中的敏感值會被遮罩', testJsonOutputMasksSensitiveValuesFromApiResponse],
   ['使用額度失敗時仍顯示人類可讀的手動額度', testUsageFailureKeepsHumanManualOutput],
   ['終端輸出分開顯示兩類額度', testHumanOutputSeparatesBothCreditTypes],
+  ['多路徑使用各自的憑證，依輸入順序分段顯示', testMultipleAuthHumanOutput],
   ['零筆手動重置額度顯示空狀態框與訊息', testNoCreditsShowsEmptyBoxMessage],
   ['空狀態框寬度上限為 80 欄', testNoCreditsBoxCapsAtMaxWidth],
 ];

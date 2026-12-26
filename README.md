@@ -85,6 +85,18 @@ codex-reset-checker --auth /path/to/auth.json
 codex-reset-checker /path/to/auth.json
 ```
 
+### 一次查詢多個登入檔
+
+```bash
+codex-reset-checker ./work/auth.json ./personal/auth.json
+codex-reset-checker --auth ./work/auth.json --auth="./my account/auth.json" --json
+codex-reset-checker ./work/auth.json ./personal/auth.json --watch
+```
+
+每個路徑都是獨立的參數。可以直接列出路徑、重複使用 `--auth`，也可以混用兩種寫法。路徑含空格時請加上引號。終端機會依輸入順序分段顯示結果，每段標明來源路徑。`--watch` 每次刷新都會重新讀取所有檔案。
+
+**重置一次只能指定一個登入檔。** 多個路徑搭配 `--reset` 或 `--reset=<uuid>` 時，工具會在送出任何請求前結束，即使加上 `--force` 也一樣。
+
 ### 輸出 JSON
 
 ```bash
@@ -93,6 +105,8 @@ codex-reset-checker --auth /path/to/auth.json --json
 ```
 
 `--json` 會在保留手動重置 API 原始欄位的前提下，輸出單行 JSON。輸出會新增標準化的 `usage` 欄位，並以 `usage_raw` 保留 `/wham/usage` 的原始回應，以 `account_status` 保留 `/accounts/check` 的原始回應（含續約時間），適合交給其他工具處理。使用額度查詢失敗時，`usage` 會是 `null`，並新增 `usage_error`；警告會輸出至標準錯誤，不混入 JSON 標準輸出。
+
+未指定路徑或只指定一個路徑時，輸出維持原本的 JSON 物件。指定多個路徑時，每次查詢輸出一行 JSON 陣列，順序與輸入相同。成功的項目會在原有欄位加上 `auth_path`。若登入檔無法使用或手動重置額度查詢失敗，該項目只包含 `auth_path` 和 `error`，其餘項目仍會輸出。
 
 ### 使用一筆手動重置額度
 
@@ -215,7 +229,7 @@ codex-reset-checker
 - `tokens.access_token`（必要）
 - `tokens.account_id`（可選，有才放入 request header）
 
-若缺少 `tokens.access_token`，程式直接退出並顯示錯誤訊息，不會送出 API 請求。
+若缺少 `tokens.access_token`，工具會顯示錯誤，不會為該檔案送出 API 請求。
 
 * * *
 
@@ -366,7 +380,9 @@ JSON 輸出範例：
 - `警告：使用額度查詢失敗，仍顯示手動重置額度。...`
 - `警告：重置已獲後端接受，但重新查詢後未觀察到用量下降...`
 
-手動重置額度查詢失敗時，程式會以非零狀態退出。使用額度查詢是附加流程；若該端點收到 401、429、5xx 或回應格式無法解析，程式仍會顯示手動重置額度。`--json` 模式會以 `usage: null` 與 `usage_error` 表示這個狀態。
+單次查詢時，任一登入檔無法使用或手動重置額度查詢失敗，工具仍會處理其他路徑，最後以結束碼 `1` 退出。`--watch` 會在下一輪重新查詢所有路徑。
+
+使用額度查詢是附加流程。若該端點收到 401、429、5xx 或回應格式無法解析，程式仍會顯示手動重置額度。`--json` 模式會以 `usage: null` 與 `usage_error` 表示這個狀態。
 
 若查詢收到 401/403，多半是 Token 過期、登入權限問題或會話已失效，請先在 Codex 端重新登入，確認 `~/.codex/auth.json` 已更新。重置端點的 403 也可能包含 `rate_limit_reset_ineligible`，代表後端判定目前不符合重置資格。錯誤回應中的 Token 與帳號識別值會遮罩，不會輸出。
 
