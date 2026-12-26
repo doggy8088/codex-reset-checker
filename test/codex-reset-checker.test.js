@@ -8,6 +8,9 @@ const https = require('https');
 const os = require('os');
 const path = require('path');
 
+// 一般比對使用純文字與固定的終端機寬度。顏色與響應式版面另行指定測試條件。
+process.env.NO_COLOR = '1';
+if (process.stdout.isTTY) process.stdout.columns = 80;
 const checker = require('../bin/codex-reset-checker.js');
 
 function createFakeHttps(responses) {
@@ -83,9 +86,14 @@ async function withFakeHttps(responses, callback) {
   }
 }
 
-function createAuthFile(accessToken = 'token-secret', accountId = 'account-secret', extraTokens = {}) {
+function createAuthFile(
+  accessToken = 'token-secret',
+  accountId = 'account-secret',
+  extraTokens = {},
+  fileName = 'auth.json'
+) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-reset-checker-'));
-  const authPath = path.join(directory, 'auth.json');
+  const authPath = path.join(directory, fileName);
   fs.writeFileSync(authPath, JSON.stringify({
     tokens: {
       access_token: accessToken,
@@ -804,6 +812,7 @@ async function testVersionCliOptions() {
   });
   assert.ok(stdoutHelp.includes('[auth.json 路徑 ...]'));
   assert.ok(stdoutHelp.includes('可重複指定'));
+  assert.ok(stdoutHelp.includes('--show-email'));
   assert.ok(stdoutHelp.includes('限單一路徑'));
   assert.ok(stdoutHelp.includes('-v, --version'));
   assert.ok(stdoutHelp.includes('顯示版本資訊'));
@@ -1379,8 +1388,12 @@ async function testWatchMouseClickTogglesResetTime() {  const auth = createAuthF
 }
 
 async function testMultipleAuthWatch() {
-  const first = createAuthFile('first-token', 'first-account');
-  const second = createAuthFile('second-token', 'second-account');
+  const first = createAuthFile('first-token', 'first-account', {
+    id_token: createIdToken({}, { email: 'alice@example.com' }),
+  });
+  const second = createAuthFile('second-token', 'second-account', {
+    id_token: createIdToken({}, { 'https://api.openai.com/profile': { email: 'bob@example.org' } }),
+  });
   const input = new EventEmitter();
   input.isTTY = true;
   const writes = [];
@@ -1409,6 +1422,8 @@ async function testMultipleAuthWatch() {
         const initial = await captureConsole(() => watcher.ready);
         const assertBothAccounts = (lines) => {
           for (const authPath of paths) assert.ok(lines.some((line) => line.includes(authPath)));
+          assert.deepStrictEqual(lines.filter((line) => line.includes('電子郵件')).map((line) =>
+            line.match(/電子郵件：(\S+)/)[1]), ['al***e@example.com', 'b***b@example.org']);
           assert.strictEqual(lines.filter((line) => line.includes('Spacebar')).length, 1);
           assert.ok(lines[lines.length - 1].includes('下次刷新'));
           assert.ok(lines.some((line) => line.includes('續約時間：2026-10-05 10:31 +00:00')));
@@ -1441,29 +1456,47 @@ async function testMultipleAuthWatch() {
 }
 
 async function testMultipleAuthWatchJson() {
-  const first = createAuthFile();
+  const first = createAuthFile('token-secret', 'account-secret', {
+    id_token: createIdToken({}, { email: 'alice@example.com' }),
+  });
   const second = createAuthFile('');
   const writes = [];
   try {
     const options = checker.getCliOptions([first.authPath, second.authPath, '--watch', '--json']);
     await withFakeHttps({ default: { body: { available_count: 2 } } }, async () => {
-      const watcher = checker.startWatch(options, {
+      const dependencies = {
         output: { isTTY: false, write: (text) => writes.push(text) },
         input: { isTTY: false },
         signalEmitter: new EventEmitter(),
         setIntervalFunction: () => ({}), clearIntervalFunction: () => {},
-      });
+      };
+      const watcher = checker.startWatch(options, dependencies);
       try {
         const initial = await captureConsole(() => watcher.ready);
         const rows = JSON.parse(initial.stdout.join('\n'));
         assert.strictEqual(rows[0].available_count, 2);
+        assert.strictEqual(rows[0].email, 'al***e@example.com');
         assert.match(rows[1].error, /tokens\.access_token/);
-        fs.writeFileSync(second.authPath, JSON.stringify({ tokens: { access_token: 'new-token' } }));
+        fs.writeFileSync(second.authPath, JSON.stringify({ tokens: {
+          access_token: 'new-token', id_token: createIdToken({}, { email: 'bob@example.org' }),
+        } }));
         const refresh = await captureConsole(() => watcher.refresh());
-        assert.deepStrictEqual(JSON.parse(refresh.stdout.join('\n')).map((r) => r.available_count), [2, 2]);
+        const refreshedRows = JSON.parse(refresh.stdout.join('\n'));
+        assert.deepStrictEqual(refreshedRows.map((r) => r.available_count), [2, 2]);
+        assert.deepStrictEqual(refreshedRows.map((r) => r.email), ['al***e@example.com', 'b***b@example.org']);
         assert.deepStrictEqual(writes, [], 'JSON 資料流不應混入清除畫面的控制碼');
       } finally {
         watcher.stop();
+      }
+      const single = checker.startWatch(
+        checker.getCliOptions(['--watch', '--json', '--show-email', first.authPath]), dependencies
+      );
+      try {
+        const { stdout } = await captureConsole(() => single.ready);
+        assert.strictEqual(JSON.parse(stdout.join('\n')).email, 'alice@example.com');
+        assert.deepStrictEqual(writes, [], '單帳號 JSON 也不應混入控制碼');
+      } finally {
+        single.stop();
       }
     });
   } finally {
@@ -1515,12 +1548,220 @@ async function testWatchHumanOutputEndsWithControls() {
   }
 }
 
-function createIdToken(authClaims) {
+function createIdToken(authClaims, claims = {}) {
   const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64')
     .replace(/=+$/, '')
     .replace(/\+/g, '-')
     .replace(/\//g, '_');
-  return `${encode({ alg: 'none' })}.${encode({ 'https://api.openai.com/auth': authClaims })}.signature`;
+  const payload = { ...claims, 'https://api.openai.com/auth': authClaims };
+  return `${encode({ alg: 'none' })}.${encode(payload)}.signature`;
+}
+
+async function testSingleAccountEmail() {
+  const email = 'alice@example.com';
+  const auth = createAuthFile('token-secret', 'account-secret', {
+    id_token: createIdToken({ chatgpt_subscription_active_until: '2026-10-05T10:31:00Z' }, {
+      email,
+      'https://api.openai.com/profile': { email: 'other@example.org' },
+    }),
+  });
+  try {
+    for (const showEmail of [false, true]) {
+      const args = [auth.authPath, '--time-format=utc'];
+      if (showEmail) args.push('--show-email');
+      const { stdout, stderr, calls } = await captureMain(args, {
+        '/backend-api/wham/rate-limit-reset-credits': { body: { credits: [] } },
+        '/backend-api/wham/usage': { body: usageResponse() },
+        '/backend-api/accounts/check/v4-2023-04-27': { statusCode: 503 },
+      });
+      const expected = showEmail ? email : 'al***e@example.com';
+      assert.ok(stdout[2].includes(`電子郵件：${expected}`));
+      assert.ok(stdout.some((line) => line.includes('使用方案：Pro')));
+      assert.ok(stdout.some((line) => line.includes('續約時間：2026-10-05 10:31 +00:00')));
+      assert.strictEqual(stdout.join('\n').includes(email), showEmail);
+      assert.ok(!stdout.join('\n').includes('other@example.org'));
+      assert.deepStrictEqual(stderr, []);
+      assert.strictEqual(calls.length, 3, '取得電子郵件不需額外請求');
+    }
+    assert.throws(() => checker.getCliOptions(['--show-email', '--show-email']), /只能指定一次/);
+  } finally {
+    auth.cleanup();
+  }
+}
+
+async function testEmailHeaderLayout() {
+  const originalColumns = process.stdout.columns;
+  const email = '測試信箱.sales+personal@department.example.com';
+  try {
+    for (const columns of [30, 38, 40, 58, 80, 100, 120]) {
+      process.stdout.columns = columns;
+      const { stdout } = await captureConsole(() => checker.renderOutput(
+        { credits: [] }, null, { plan_type: 'plus' }, null,
+        { account_plan: { subscription_expires_at_timestamp: 1893542400 } },
+        { email, showEmail: true, timeFormat: 'utc' }
+      ));
+      const header = stdout.slice(0, stdout.indexOf('使用額度'));
+      for (const line of header) {
+        assert.strictEqual(checker.textDisplayWidth(line), Math.min(columns, 100), line);
+      }
+      assert.ok(header.join('').replace(/[│ ]/g, '').includes(email), '長信箱換行後仍須完整');
+      if (columns >= 38 && columns <= 58) {
+        assert.ok(header[3].includes('@department.example.com'), '有空間時整個網域一起換行');
+      }
+      assert.ok(header.some((line) => line.includes('+00:00')), '時區不應從中間斷行');
+      if (columns >= 100) {
+        assert.strictEqual(header.length, 5);
+        assert.ok(header[2].includes('使用方案：Plus'));
+        assert.ok(header[3].includes('續約時間：'));
+        assert.strictEqual(
+          checker.textDisplayWidth(header[2].split('使用方案')[0]),
+          checker.textDisplayWidth(header[3].split('續約時間')[0])
+        );
+      }
+    }
+  } finally {
+    if (originalColumns === undefined) delete process.stdout.columns;
+    else process.stdout.columns = originalColumns;
+  }
+}
+
+async function testEmailHeaderStyle() {
+  const render = (noColor) => execFileSync(process.execPath, ['-e', `
+    process.stdout.isTTY = true;
+    process.stdout.columns = 80;
+    const cli = require('./bin/codex-reset-checker.js');
+    cli.renderOutput({}, null, { email: 'alice@example.com' }, null, null, {});
+  `], {
+    cwd: path.resolve(__dirname, '..'),
+    env: { ...process.env, NO_COLOR: noColor },
+    encoding: 'utf8',
+  });
+  const styled = render('');
+  const plain = render('1');
+  assert.ok(styled.includes('\x1b[1mal***e@example.com\x1b[0m'));
+  assert.ok(!plain.includes('\x1b'));
+  assert.strictEqual(styled.split('\n')[2].replace(/\x1b\[[0-9;]*m/g, ''), plain.split('\n')[2]);
+}
+
+async function testAccountEmailJson() {
+  const first = createAuthFile('first-token', 'first-account', {
+    id_token: createIdToken({}, { email: 'alice+work@example.com' }),
+  });
+  const second = createAuthFile('second-token', 'second-account', {
+    id_token: createIdToken({}, { 'https://api.openai.com/profile': { email: 'bo@example.org' } }),
+  });
+  const responses = {
+    '/backend-api/wham/rate-limit-reset-credits': { body: { available_count: 1, credits: [] } },
+    '/backend-api/wham/usage': [
+      { body: { ...usageResponse(), email: 'alice+work@example.com' } },
+      { statusCode: 429, body: 'Contact bo@example.org' },
+    ],
+    '/backend-api/accounts/check/v4-2023-04-27': {
+      body: { 'bo@example.org': { note: 'alice+work@example.com', token: 'first-token' } },
+    },
+  };
+  try {
+    const paths = [first.authPath, second.authPath];
+    for (const showEmail of [false, true]) {
+      const args = showEmail ? ['--json', '--show-email'] : ['--json'];
+      const single = await captureMain([...args, first.authPath], responses);
+      const firstEmail = showEmail ? 'alice+work@example.com' : 'al***k@example.com';
+      const secondEmail = showEmail ? 'bo@example.org' : 'b***@example.org';
+      assert.strictEqual(JSON.parse(single.stdout[0]).email, firstEmail);
+      const { stdout, stderr } = await captureMain([...args, ...paths], responses);
+      const rows = JSON.parse(stdout[0]);
+      assert.deepStrictEqual(rows.map((row) => row.email), [firstEmail, secondEmail]);
+      assert.deepStrictEqual(rows.map((row) => row.auth_path), paths);
+      assert.doesNotMatch(stdout[0], /first-token|second-token/);
+      assert.ok(stderr[0].includes('b***@example.org'));
+      assert.strictEqual(rows[0].usage_raw.email, 'al***k@example.com');
+      assert.strictEqual(rows[0].account_status['b***@example.org'].note, 'al***k@example.com');
+      if (!showEmail) {
+        assert.doesNotMatch([...single.stdout, ...stdout, ...stderr].join('\n'),
+          /alice\+work@example\.com|bo@example\.org/);
+      }
+    }
+  } finally {
+    first.cleanup();
+    second.cleanup();
+  }
+}
+
+async function testEmailFallbacks() {
+  const invalid = 'not-an-id-token';
+  const cases = [
+    [createIdToken({}, { email: 'a@example.com' }), null, '***@example.com'],
+    [createIdToken({}, { email: 'will@example.com' }), null, 'w***l@example.com'],
+    [createIdToken({}, { email: '測試帳號@example.com' }), null, '測***號@example.com'],
+    [createIdToken({}, { email: 'invalid', 'https://api.openai.com/profile': { email: 'abc@example.com' } }),
+      'wrong@example.com', 'a***c@example.com'],
+    [invalid, 'sales+web@example.com', 'sa***b@example.com'],
+    [invalid, null, null],
+    [createIdToken({}, { email: 'invalid@.' }), null, null],
+    [createIdToken({}, { email: 'danger\x1b[2J@example.com' }), 'bad email', null],
+  ];
+  for (const [idToken, usageEmail, expected] of cases) {
+    const auth = createAuthFile('token-secret', 'account-secret', { id_token: idToken });
+    const responses = {
+      '/backend-api/wham/usage': { body: { ...usageResponse(), email: usageEmail } },
+      default: { body: {} },
+    };
+    try {
+      const json = await captureMain([auth.authPath, '--json'], responses);
+      assert.strictEqual(JSON.parse(json.stdout[0]).email, expected);
+      const human = await captureMain([auth.authPath], responses);
+      assert.ok(human.stdout.some((line) => line.includes(`電子郵件：${expected || 'N/A'}`)));
+    } finally {
+      auth.cleanup();
+    }
+  }
+}
+
+async function testEmailPrivacyInPathsAndErrors() {
+  const auth = createAuthFile('token-secret', 'account-secret', {
+    id_token: createIdToken({}, { email: 'alice@example.com' }),
+  }, 'alice@example.com.json');
+  const missing = path.join(path.dirname(auth.authPath), 'bob@example.org', 'auth.json');
+  try {
+    for (const extraArgs of [[], ['--json']]) {
+      const { stdout, stderr, exitCode } = await captureMain([auth.authPath, missing, ...extraArgs], {
+        '/backend-api/wham/usage': { statusCode: 403, body: 'No access for alice@example.com' },
+        default: { body: { credits: [] } },
+      });
+      assert.strictEqual(exitCode, 1);
+      assert.doesNotMatch([...stdout, ...stderr].join('\n'), /alice@example\.com|bob@example\.org/);
+      assert.ok(stdout.join('\n').includes('al***e@example.com.json'));
+      assert.ok(stderr.join('\n').includes('b***b@example.org'));
+    }
+    fs.writeFileSync(auth.authPath, '{"email":alice@example.com}');
+    await assert.rejects(captureMain([auth.authPath], {}), (error) => {
+      assert.match(error.message, /讀取或解析 auth\.json 失敗/);
+      assert.doesNotMatch(error.message, /alice@/);
+      return true;
+    });
+  } finally {
+    auth.cleanup();
+  }
+}
+
+async function testEmailPrivacyInApiLabels() {
+  const usage = {
+    ...usageResponse(),
+    plan_type: 'owner@example.org',
+    additional_rate_limits: [{
+      limit_name: 'admin@example.org',
+      primary_window: { used_percent: 42, limit_window_seconds: 18000 },
+    }],
+  };
+  const { stdout } = await captureConsole(() => checker.renderOutput(
+    { credits: [{ status: 'user@example.org' }] },
+    checker.normalizeUsageResponse(usage), usage, null, null,
+    { email: 'alice@example.com', showEmail: true }
+  ));
+  const lines = stdout.join('\n');
+  assert.ok(lines.includes('alice@example.com'));
+  assert.doesNotMatch(lines, /(?:owner|admin|user)@example\.org/i);
+  assert.ok(lines.includes('ad***n@example.org'));
 }
 
 const CLOUDFLARE_CHALLENGE = {
@@ -1791,7 +2032,9 @@ async function testResetSuccessPostsUuidAndRefetchesUsage() {
 }
 
 async function testResetCancellationDoesNotPost() {
-  const auth = createAuthFile();
+  const auth = createAuthFile('token-secret', 'account-secret', {
+    id_token: createIdToken({}, { email: 'alice@example.com' }),
+  });
 
   try {
     const captured = await captureConsole(() => withFakeHttps({
@@ -1822,6 +2065,8 @@ async function testResetCancellationDoesNotPost() {
     }));
 
     assert.strictEqual(captured.result.result.outcome, 'cancelled');
+    assert.ok(captured.stdout.some((line) => line.includes('電子郵件：al***e@example.com')));
+    assert.ok(!captured.stdout.join('\n').includes('alice@example.com'));
     assert.ok(
       !captured.result.calls.some(
         (call) => call.path === '/backend-api/wham/rate-limit-reset-credits/consume'
@@ -1834,7 +2079,9 @@ async function testResetCancellationDoesNotPost() {
 }
 
 async function testForceResetSkipsConfirmationAndPosts() {
-  const auth = createAuthFile();
+  const auth = createAuthFile('token-secret', 'account-secret', {
+    id_token: createIdToken({}, { email: 'alice@example.com' }),
+  });
   const requestId = '8ae96ff3-3425-4f4c-8772-b6fd61502868';
   let confirmationCalled = false;
 
@@ -1866,6 +2113,7 @@ async function testForceResetSkipsConfirmationAndPosts() {
           reset: true,
           resetRequestId: requestId,
           force: true,
+          showEmail: true,
         },
         {
           confirmationFunction: async () => {
@@ -1881,6 +2129,7 @@ async function testForceResetSkipsConfirmationAndPosts() {
     }));
 
     assert.strictEqual(confirmationCalled, false);
+    assert.strictEqual(captured.stdout.filter((line) => line.includes('alice@example.com')).length, 2);
     assert.strictEqual(captured.result.result.outcome, 'reset');
     assert.ok(
       captured.result.calls.some(
@@ -2764,8 +3013,15 @@ const tests = [
   ['watch 滑鼠點擊重設時間可在倒數與確切時間間切換', testWatchMouseClickTogglesResetTime],
   ['watch 點擊命中區對應實際重設時間列', testWatchUsageZonesMatchRenderedRows],
   ['watch 輸出最後一行顯示操作提示', testWatchHumanOutputEndsWithControls],
+  ['單帳號標頭預設隱碼，--show-email 可顯示完整信箱並保留續約時間', testSingleAccountEmail],
+  ['信箱標頭寬螢幕對齊雙欄，窄螢幕完整換行且不超過版面寬度', testEmailHeaderLayout],
+  ['彩色終端機以粗體顯示隱碼信箱，NO_COLOR 保留相同版面', testEmailHeaderStyle],
+  ['單帳號及多帳號 JSON 顯示信箱，原始回應與警告不洩漏完整地址', testAccountEmailJson],
+  ['短帳號、中文信箱、備援來源與無法取得信箱的情況', testEmailFallbacks],
+  ['登入檔路徑、解析錯誤和 API 回應都會保護信箱', testEmailPrivacyInPathsAndErrors],
+  ['顯示完整帳號時，其他 API 欄位出現的信箱仍會隱碼', testEmailPrivacyInApiLabels],
   ['多路徑監看共用一行操作提示，點擊第二個帳號可從快取重繪', testMultipleAuthWatch],
-  ['多路徑監看 JSON 每次刷新輸出一行，登入檔修復後會恢復查詢', testMultipleAuthWatchJson],
+  ['單帳號及多帳號監看 JSON 每次輸出一行，修復登入檔後會恢復查詢', testMultipleAuthWatchJson],
   ['帳戶狀態遇到 Cloudflare 挑戰會重試且不偽裝瀏覽器', testAccountStatusRetriesAfterCloudflareChallenge],
   ['帳戶狀態查詢失敗時以 id_token 的訂閱期限作為續約時間', testRenewalFallsBackToIdTokenClaim],
   ['id_token 格式錯誤時續約時間顯示 N/A', testRenewalFallbackIgnoresMalformedIdToken],
